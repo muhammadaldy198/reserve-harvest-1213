@@ -3,7 +3,9 @@ import { createInterface } from "node:readline";
 const LAMPORTS = 1_000_000_000;
 const MAX_ORDERS = 16;
 const MAX_POSITIONS = 5;
+// Hard portfolio brake: flatten and pause well before the 50% guardrail.
 const DRAWDOWN_BRAKE = 0.28;
+// Equity estimate haircuts marked positions for exit fees.
 const FEE_HAIRCUT = 0.9875;
 
 type Order = {
