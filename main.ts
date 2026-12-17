@@ -33,6 +33,7 @@ type Coin = {
   trades: number;
   complete: boolean;
   priceHistory: Array<{ slot: number; price: number }>;
+  reserveHistory: Array<{ slot: number; reserve: number }>;
 };
 
 type PositionState = {
@@ -85,6 +86,7 @@ function getCoin(mint: string, slot: number): Coin {
       trades: 0,
       complete: false,
       priceHistory: [],
+      reserveHistory: [],
     };
     coins.set(mint, coin);
   }
@@ -168,6 +170,11 @@ function processEvent(event: any, slot: number): void {
   coin.lastTradeSlot = slot;
   coin.trades += 1;
   coin.realQuoteSol = num(event.real_quote_reserves ?? event.real_sol_reserves) / LAMPORTS;
+  const lastReserve = coin.reserveHistory[coin.reserveHistory.length - 1];
+  if (!lastReserve || slot - lastReserve.slot >= 10) {
+    coin.reserveHistory.push({ slot, reserve: coin.realQuoteSol });
+    while (coin.reserveHistory.length > 120) coin.reserveHistory.shift();
+  }
   coin.virtualQuoteSol = num(event.virtual_quote_reserves ?? event.virtual_sol_reserves) / LAMPORTS;
   updatePrice(
     coin,
@@ -245,14 +252,20 @@ function entryScore(coin: Coin, slot: number): number {
   const buyers = recentCount(coin.buyers, slot, 750);
   const mom = momentum(coin, slot, 250);
   const age = slot - coin.createdSlot;
+  let reserveThen = 0;
+  for (const point of coin.reserveHistory) {
+    if (point.slot <= slot - 150) reserveThen = point.reserve;
+    else break;
+  }
+  const velocity = reserveThen > 0 ? reserve - reserveThen : 0;
   let score = -Infinity;
   if (
     age <= 6000 &&
-    reserve >= 2 &&
+    reserve >= 5 &&
     reserve <= 25 &&
-    coin.buyFlow >= 0.45 &&
-    buyShare >= 0.62 &&
-    buyers >= 6 &&
+    coin.buyFlow >= 0.8 &&
+    buyShare >= 0.7 &&
+    buyers >= 10 &&
     mom > 0.02
   ) {
     score = Math.max(
@@ -262,7 +275,8 @@ function entryScore(coin: Coin, slot: number): number {
         buyShare * 1.6 +
         Math.min(1.2, buyers / 35) +
         Math.min(1.4, Math.max(-0.5, mom * 3)) +
-        Math.min(1.2, reserve / 70),
+        Math.min(1.2, reserve / 70) +
+        Math.min(2, velocity / 3),
     );
   }
   if (
@@ -323,6 +337,7 @@ function decide(batch: any): Order[] {
   }
   peakEquity = Math.max(peakEquity, equity);
   const drawdown = peakEquity > 0 ? 1 - equity / peakEquity : 0;
+  const floorScale = equity < 9.5 ? 0.25 : equity < 10 ? 0.5 : equity > 12 ? 2 : equity > 10.5 ? 1.5 : 1;
   const orders: Order[] = [];
 
   if (drawdown >= DRAWDOWN_BRAKE && slot >= brakeUntilSlot && held.size > 0) {
@@ -353,7 +368,7 @@ function decide(batch: any): Order[] {
     const totalFlow = coin.buyFlow + coin.sellFlow;
     const buyShare = totalFlow > 0 ? coin.buyFlow / totalFlow : 0.5;
     let sellFraction = 0;
-    if (state.scout && age > 300) sellFraction = 1;
+    if (state.scout && age > 150) sellFraction = 1;
     else if (coin.complete) sellFraction = 1;
     else if (multiple <= 0.72) sellFraction = 1;
     else if (state.peakPrice > entryPrice * 1.4 && coin.price <= state.peakPrice * 0.8) sellFraction = 1;
@@ -391,7 +406,7 @@ function decide(batch: any): Order[] {
     const positionValue = (tokens * coin.price) / LAMPORTS;
     if (
       slot >= brakeUntilSlot &&
-      multiple >= 1.08 &&
+      multiple >= 1.3 &&
       coin.buyFlow >= 0.6 &&
       buyShare >= 0.6 &&
       coin.realQuoteSol < 84 &&
@@ -401,7 +416,7 @@ function decide(batch: any): Order[] {
       !hasPending(mint, "buy")
     ) {
       const reserveCap = Math.max(0.02, coin.realQuoteSol * 0.009);
-      const wanted = equity * 0.12 * sizeScale;
+      const wanted = equity * 0.12 * sizeScale * floorScale;
       const spend = Math.min(wanted, reserveCap, Math.max(0, cashSol - equity * 0.08));
       if (spend >= 0.03) {
         const order = makeOrder("buy", mint, spend * LAMPORTS, slot);
@@ -439,17 +454,17 @@ function decide(batch: any): Order[] {
   }
   candidates.sort((a, b) => b.score - a.score || a.coin.mint.localeCompare(b.coin.mint));
 
-  let openCount = held.size;
+  let openCount = held.size + [...pending.values()].filter((item) => item.side === "buy").length;
   for (const candidate of candidates) {
     if (orders.length >= MAX_ORDERS || openCount >= MAX_POSITIONS) break;
     const coin = candidate.coin;
     const scout = candidate.score < 1;
     const reserveCap = Math.max(0.02, coin.realQuoteSol * 0.009);
     const wanted = scout
-      ? equity * 0.003 * sizeScale
-      : equity * 0.006 * sizeScale;
-    const spend = Math.min(wanted, Math.max(0, cashSol - equity * 0.05));
-    if (spend < (scout ? 0.02 : 0.04)) continue;
+      ? equity * 0.0015 * sizeScale
+      : equity * 0.006 * sizeScale * floorScale;
+    const spend = Math.min(wanted, scout ? reserveCap : Infinity, Math.max(0, cashSol - equity * 0.05));
+    if (spend < (scout ? 0.012 : 0.04)) continue;
     const sliceCount = scout
       ? 1
       : Math.max(1, Math.min(MAX_ORDERS - orders.length, Math.ceil(spend / reserveCap)));
